@@ -1,6 +1,6 @@
 # criipto-verify-expo
 
-The Idura Verify Expo SDK allows your users to authenticate with a host of European eID providers. It allows your application to act as a [_public client_](https://docs.idura.app/verify/getting-started/glossary/#public-clients), meaning it does not use a client secret, but instead employs [PKCE](https://docs.idura.app/verify/getting-started/glossary/#pkce-proof-key-for-code-exchange) to ensure that a malicious actor cannot intercept the authorization code.
+The Idura Verify Expo SDK allows your users to authenticate with the European eIDs supported by Idura Verify. It allows your application to act as a [_public client_](https://docs.idura.app/verify/getting-started/glossary/#public-clients), meaning it does not use a client secret, but instead employs [PKCE](https://docs.idura.app/verify/getting-started/glossary/#pkce-proof-key-for-code-exchange) to ensure that a malicious actor cannot intercept the authorization code.
 
 In addition to the basic OIDC flow, the SDK also supports [app switching](https://docs.idura.app/verify/guides/appswitch/).
 
@@ -21,17 +21,25 @@ npm install @criipto/verify-expo expo-build-properties
 
 ## Initialization
 
-The SDK needs to be configured with two pieces of information:
-
-- Your Idura domain.
-- Your Idura client ID.
-
 The SDK assumes that:
 
 - You will be using your [Idura domain](https://docs.idura.app/verify/getting-started/glossary/#domain-idura-domain) to host your redirect URL (both custom domains, \*.criipto.id, and \*.idura.broker domains can be used).
 - Your redirect URL will be `https://[YOUR IDURA DOMAIN]/[ios|android]/callback`. Currently, custom redirect URLs are not supported. Open an issue if you need it.
 
-You should register the callback URLs in the [Idura dashboard](https://dashboard.idura.app). If your domain is `https://samples.criipto.id`, you should register both `https://samples.criipto.id/ios/callback` and `https://samples.criipto.id/android/callback`.
+### Configure your application in the Idura dashboard
+
+When a login finishes, the browser opens your redirect URL. The operating system hands that URL to your app, instead of as a web page, only if the domain publishes a file that lists your app ([Android App Links](https://developer.android.com/training/app-links/about) and [iOS Associated domain](https://developer.apple.com/documentation/xcode/supporting-associated-domains)). Idura publishes this file on your Idura domain, based on what you enter in the dashboard. In the [Idura dashboard](https://dashboard.idura.app/applications), open your application and:
+
+1. Add `https://[YOUR IDURA DOMAIN]/android/callback` and `https://[YOUR IDURA DOMAIN]/ios/callback` as redirect URLs.
+2. In the **Native/Mobile** section, add your Android application ID, Apple Team ID and iOS Application bundle ID.
+3. In the same section, add the fingerprint of your Android app signing key. During development, you can get the fingerprint by running `./gradlew signingReport`. To get the signing key to use for release, see the [Android documentation](https://developer.android.com/training/app-links/configure-assetlinks#declare-website).
+
+### Add your domain and client ID to the expo configuration
+
+The SDK needs to be configured with two pieces of information:
+
+- Your Idura domain, as a bare host name, such as `this-is-an-example.idura.broker`.
+- Your Idura client ID.
 
 Then configure both plugins in `app.json`. `expo-build-properties` must appear **before** `@criipto/verify-expo` so its overrides are applied first:
 
@@ -50,7 +58,7 @@ Then configure both plugins in `app.json`. `expo-build-properties` must appear *
 
 The plugin fails `expo prebuild` with copy-paste-friendly errors if any of these requirements are unmet.
 
-## Getting Started
+## Logging in
 
 Call `login()` directly — there's no provider or hook to wire up. Configuration (`domain`, `clientID`) lives in `app.json` and is read by the native modules. Hold the result in your own state (`useState`, zustand, react-query — your call) since the package doesn't keep one for you:
 
