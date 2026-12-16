@@ -124,6 +124,41 @@ useEffect(() => {
 
 It is entirely optional, never throws, and is cheap to call more than once. Because it reports nothing, a misconfigured app still fails at `login()` with `ModuleNotConfiguredError` — the native side logs the reason under the `CriiptoVerifyExpo` tag (logcat) or via `NSLog`, so you can see it while wiring up an integration.
 
+## Switching domains at runtime
+
+Some apps need to log in against more than one Idura domain from the same build, for example a hidden review mode that lets App Store reviewers log in against your test domain with test users. The operating system only hands the redirect back to your app for domains declared at build time, so pass the plugin an array of domains, each with the client ID of its application. Exactly one of them must be marked `"default": true`:
+
+```json
+[
+  "@criipto/verify-expo",
+  [
+    {
+      "domain": "my-app.idura.broker",
+      "clientID": "urn:my:application:identifier:XXXX",
+      "default": true
+    },
+    {
+      "domain": "my-app-test.idura.broker",
+      "clientID": "urn:my:test:application:identifier:YYYY"
+    }
+  ]
+]
+```
+
+Then pass `domain` to `login()`, and to `warmUp()` if you use it. Without it, both use the default domain:
+
+```ts
+await warmUp({ domain: "my-app-test.idura.broker" });
+await login({
+  acrValues: "urn:grn:authn:dk:mitid:substantial",
+  domain: "my-app-test.idura.broker",
+});
+```
+
+A domain that is not configured makes `login()` throw `ModuleNotConfiguredError`.
+
+Configure the Native/Mobile section of the application on **every** listed domain, as described in [Configure your application in the Idura dashboard](#configure-your-application-in-the-idura-dashboard). On Android 11 and lower, the system only treats the app as the handler for its links if [all hosts in the manifest verify](https://developer.android.com/training/app-links/verify-android-applinks), so one misconfigured domain breaks login on the others as well.
+
 ## Ephemeral sessions (iOS only)
 
 The web view used to display the login page lets you choose between an ephemeral or a shared browser session.
