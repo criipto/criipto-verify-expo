@@ -23,6 +23,17 @@ export interface LoginParams {
   prompt?: Prompt;
   action?: Action;
   preferEphemeralSession?: boolean;
+  /**
+   * The Idura domain to log in against, defaulting to the plugin's default domain. It must be one
+   * of the domains in the plugin options, because the OS only returns the redirect to the app for
+   * domains declared at build time.
+   */
+  domain?: string;
+}
+
+export interface WarmUpParams {
+  /** The Idura domain to warm up, defaulting to the plugin's default domain. */
+  domain?: string;
 }
 
 export interface LoginResult {
@@ -41,9 +52,9 @@ export interface LoginResult {
  * iOS) so it is visible while developing an integration. Idempotent, and cheap once warm, so
  * calling it from an effect on the screen that logs in is fine.
  */
-export async function warmUp(): Promise<void> {
+export async function warmUp(params: WarmUpParams = {}): Promise<void> {
   const module = requireNativeModule("CriiptoVerifyExpo");
-  await module.warmUp();
+  await module.warmUp(params);
 }
 
 /**

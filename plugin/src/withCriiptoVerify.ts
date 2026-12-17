@@ -9,19 +9,20 @@ import {
 const { addMetaDataItemToMainApplication, ensureToolsAvailable, getMainApplicationOrThrow } =
   AndroidConfig.Manifest;
 
-const META_DOMAIN = "criipto.verify.domain";
-const META_CLIENT_ID = "criipto.verify.clientId";
+const META_DEFAULT_DOMAIN = "criipto.verify.domain";
+const META_DOMAINS = "criipto.verify.domains";
 const REDIRECT_ACTIVITY_NAME = "eu.idura.verify.RedirectUriReceiverActivity";
 const REQUIRED_ANDROID_MIN_SDK = 26;
 
-const INFO_PLIST_DOMAIN_KEY = "IDURA_DOMAIN";
-const INFO_PLIST_CLIENT_ID_KEY = "IDURA_CLIENT_ID";
+const INFO_PLIST_DEFAULT_DOMAIN_KEY = "IDURA_DOMAIN";
+const INFO_PLIST_DOMAINS_KEY = "IDURA_DOMAINS";
 const REQUIRED_IOS_DEPLOYMENT_TARGET = "17.4";
 
-type Props = {
-  domain?: string;
-  clientID?: string;
-};
+type DomainConfig = { domain: string; clientID: string };
+
+type Props = Partial<DomainConfig> | (Partial<DomainConfig> & { default?: boolean })[];
+
+type ResolvedProps = { defaultDomain: string; domains: DomainConfig[] };
 
 type BuildPropertiesEntry = [
   string,
@@ -46,20 +47,51 @@ const compareIOSDeploymentTarget = (a: string, b: string): number => {
   return aMinor - bMinor;
 };
 
-const withCriiptoVerify: ConfigPlugin<Props | void> = (config, options) => {
-  const domain = options?.domain;
-  const clientID = options?.clientID;
+const resolveProps = (options: Props | void): ResolvedProps => {
+  if (!Array.isArray(options)) {
+    if (!options?.domain) {
+      throw new Error(
+        "@criipto/verify-expo: missing 'domain' plugin option. Add it to app.json under plugins.",
+      );
+    }
+    if (!options.clientID) {
+      throw new Error(
+        "@criipto/verify-expo: missing 'clientID' plugin option. Add it to app.json under plugins.",
+      );
+    }
+    return {
+      defaultDomain: options.domain,
+      domains: [{ domain: options.domain, clientID: options.clientID }],
+    };
+  }
 
-  if (!domain) {
+  const domains = options.map((entry, index) => {
+    if (!entry?.domain || !entry.clientID) {
+      throw new Error(
+        `@criipto/verify-expo: plugin option entry ${index} needs both 'domain' and 'clientID'.`,
+      );
+    }
+    return { domain: entry.domain, clientID: entry.clientID };
+  });
+  const duplicate = domains.find(
+    (entry, index) => domains.findIndex((other) => other.domain === entry.domain) !== index,
+  );
+  if (duplicate) {
     throw new Error(
-      "@criipto/verify-expo: missing 'domain' plugin option. Add it to app.json under plugins.",
+      `@criipto/verify-expo: domain '${duplicate.domain}' is configured more than once.`,
     );
   }
-  if (!clientID) {
+  const defaults = domains.filter((_, index) => options[index].default === true);
+  if (defaults.length !== 1) {
     throw new Error(
-      "@criipto/verify-expo: missing 'clientID' plugin option. Add it to app.json under plugins.",
+      `@criipto/verify-expo: exactly one domain in the plugin options must have "default": true, found ${defaults.length}.`,
     );
   }
+  return { defaultDomain: defaults[0].domain, domains };
+};
+
+const withCriiptoVerify: ConfigPlugin<Props | void> = (config, options) => {
+  const resolved = resolveProps(options);
 
   const buildPropertiesEntry = findBuildPropertiesEntry(config);
   const buildProperties = buildPropertiesEntry?.[1];
@@ -112,24 +144,21 @@ const withCriiptoVerify: ConfigPlugin<Props | void> = (config, options) => {
     );
   }
 
-  config = withAndroidConfig(config, { domain, clientID });
-  config = withIOSConfig(config, { domain, clientID });
+  config = withAndroidConfig(config, resolved);
+  config = withIOSConfig(config, resolved);
   return config;
 };
 
-const withAndroidConfig: ConfigPlugin<{ domain: string; clientID: string }> = (
-  config,
-  { domain, clientID },
-) =>
+const withAndroidConfig: ConfigPlugin<ResolvedProps> = (config, { defaultDomain, domains }) =>
   withAndroidManifest(config, (config) => {
     ensureToolsAvailable(config.modResults);
 
     const application = getMainApplicationOrThrow(config.modResults);
 
-    // <meta-data> entries so the module can read domain + clientID when it builds the SDK,
-    // without having to round-trip them through JavaScript.
-    addMetaDataItemToMainApplication(application, META_DOMAIN, domain);
-    addMetaDataItemToMainApplication(application, META_CLIENT_ID, clientID);
+    // <meta-data> entries so the module can read the domains and client IDs when it builds the
+    // SDK, without having to round-trip them through JavaScript.
+    addMetaDataItemToMainApplication(application, META_DEFAULT_DOMAIN, defaultDomain);
+    addMetaDataItemToMainApplication(application, META_DOMAINS, JSON.stringify(domains));
     // Override the SDK's templated RedirectUriReceiverActivity intent-filter with one where
     // `android:host` is already resolved to the consumer's domain. The SDK's own AAR manifest
     // declares the activity with `android:host="${iduraDomain}"`, relying on AGP manifest
@@ -155,7 +184,7 @@ const withAndroidConfig: ConfigPlugin<{ domain: string; clientID: string }> = (
           ],
           data: [
             { $: { "android:scheme": "https" } },
-            { $: { "android:host": domain } },
+            ...domains.map(({ domain }) => ({ $: { "android:host": domain } })),
             { $: { "android:path": "/android/callback" } },
           ],
         },
@@ -166,26 +195,26 @@ const withAndroidConfig: ConfigPlugin<{ domain: string; clientID: string }> = (
     return config;
   });
 
-const withIOSConfig: ConfigPlugin<{ domain: string; clientID: string }> = (
-  config,
-  { domain, clientID },
-) => {
+const withIOSConfig: ConfigPlugin<ResolvedProps> = (config, { defaultDomain, domains }) => {
   // The iOS SDK reads its config from Info.plist (matching the Android meta-data
-  // pattern), so the JS module never has to know domain/clientID. The
+  // pattern), so the JS module never has to know the client IDs. The
   // associated-domains entitlement is required for the browser callback to be
   // delivered back into the app via universal link — both `webcredentials` (used
   // by ASWebAuthenticationSession for callback host matching) and `applinks`
   // (used by the OS to route `/ios/callback` taps to the app, including the
   // app-switch return from MitID/BankID).
   config = withInfoPlist(config, (config) => {
-    config.modResults[INFO_PLIST_DOMAIN_KEY] = domain;
-    config.modResults[INFO_PLIST_CLIENT_ID_KEY] = clientID;
+    config.modResults[INFO_PLIST_DEFAULT_DOMAIN_KEY] = defaultDomain;
+    config.modResults[INFO_PLIST_DOMAINS_KEY] = domains;
     return config;
   });
   config = withEntitlementsPlist(config, (config) => {
     const existing =
       (config.modResults["com.apple.developer.associated-domains"] as string[]) ?? [];
-    const additions = [`webcredentials:${domain}`, `applinks:${domain}`];
+    const additions = domains.flatMap(({ domain }) => [
+      `webcredentials:${domain}`,
+      `applinks:${domain}`,
+    ]);
     config.modResults["com.apple.developer.associated-domains"] = Array.from(
       new Set([...existing, ...additions]),
     );

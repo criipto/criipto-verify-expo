@@ -1,8 +1,8 @@
 import ExpoModulesCore
 import IduraVerify
 
-private let INFO_PLIST_DOMAIN_KEY = "IDURA_DOMAIN"
-private let INFO_PLIST_CLIENT_ID_KEY = "IDURA_CLIENT_ID"
+private let INFO_PLIST_DEFAULT_DOMAIN_KEY = "IDURA_DOMAIN"
+private let INFO_PLIST_DOMAINS_KEY = "IDURA_DOMAINS"
 
 internal struct LoginParams: Record {
   @Field var acrValues: String = ""
@@ -11,6 +11,11 @@ internal struct LoginParams: Record {
   @Field var prompt: String?
   @Field var action: String?
   @Field var preferEphemeralSession: Bool?
+  @Field var domain: String?
+}
+
+internal struct WarmUpParams: Record {
+  @Field var domain: String?
 }
 
 // Preflight failures (missing Info.plist keys, unknown prompt) ride across the
@@ -32,7 +37,7 @@ public class CriiptoVerifyExpoModule: Module {
   // `IduraVerify` is `@MainActor`-isolated, so the cache and every touch of it
   // has to live on the main actor. MainActor isolation also gives us free
   // serialization of the lazy-init check — no NSLock needed.
-  @MainActor private var iduraVerify: IduraVerify?
+  @MainActor private var iduraVerifyByDomain: [String: IduraVerify] = [:]
 
   public func definition() -> ModuleDefinition {
     Name("CriiptoVerifyExpo")
@@ -49,15 +54,15 @@ public class CriiptoVerifyExpoModule: Module {
 
     // Optional warm-up; see the Android module for the rationale. Silent by design — `login()`
     // builds the SDK the same way and reports a real misconfiguration to the caller.
-    AsyncFunction("warmUp") { () async in
-      await self.warmUp()
+    AsyncFunction("warmUp") { (params: WarmUpParams) async in
+      await self.warmUp(params.domain)
     }
   }
 
   @MainActor
-  private func warmUp() {
+  private func warmUp(_ domain: String?) {
     do {
-      _ = try ensureSdk()
+      _ = try ensureSdk(domain)
     } catch {
       NSLog("[CriiptoVerifyExpo] warmUp() could not build the SDK: \(error.localizedDescription)")
     }
@@ -72,7 +77,7 @@ public class CriiptoVerifyExpoModule: Module {
   @MainActor
   private func performLogin(_ params: LoginParams) async -> [String: Any] {
     do {
-      let sdk = try ensureSdk()
+      let sdk = try ensureSdk(params.domain)
       let eid = buildEid(params)
       let prompt = try parsePrompt(params.prompt)
       let result = try await sdk.login(
@@ -115,23 +120,35 @@ public class CriiptoVerifyExpoModule: Module {
   }
 
   @MainActor
-  private func ensureSdk() throws -> IduraVerify {
-    if let iduraVerify { return iduraVerify }
-
+  private func ensureSdk(_ requestedDomain: String?) throws -> IduraVerify {
     let info = Bundle.main.infoDictionary ?? [:]
-    guard let domain = info[INFO_PLIST_DOMAIN_KEY] as? String, !domain.isEmpty else {
-      throw ModuleNotConfiguredError(message: missingInfoPlistKeyMessage(INFO_PLIST_DOMAIN_KEY))
+    guard let defaultDomain = info[INFO_PLIST_DEFAULT_DOMAIN_KEY] as? String,
+      !defaultDomain.isEmpty
+    else {
+      throw ModuleNotConfiguredError(
+        message: missingInfoPlistKeyMessage(INFO_PLIST_DEFAULT_DOMAIN_KEY))
     }
-    guard let clientId = info[INFO_PLIST_CLIENT_ID_KEY] as? String, !clientId.isEmpty else {
-      throw ModuleNotConfiguredError(message: missingInfoPlistKeyMessage(INFO_PLIST_CLIENT_ID_KEY))
+    guard let domains = info[INFO_PLIST_DOMAINS_KEY] as? [[String: String]] else {
+      throw ModuleNotConfiguredError(message: missingInfoPlistKeyMessage(INFO_PLIST_DOMAINS_KEY))
     }
-    iduraVerify = try IduraVerify(clientId: clientId, domain: domain)
-    return iduraVerify!
+    let domain = requestedDomain ?? defaultDomain
+    if let cached = iduraVerifyByDomain[domain] { return cached }
+
+    guard let clientId = domains.first(where: { $0["domain"] == domain })?["clientID"] else {
+      throw ModuleNotConfiguredError(
+        message: "Domain '\(domain)' is not configured. Add it to the @criipto/verify-expo Expo "
+          + "plugin options, then run `expo prebuild`. Configured domains: "
+          + domains.compactMap { $0["domain"] }.joined(separator: ", ") + ".")
+    }
+
+    let sdk = try IduraVerify(clientId: clientId, domain: domain)
+    iduraVerifyByDomain[domain] = sdk
+    return sdk
   }
 
   private func missingInfoPlistKeyMessage(_ key: String) -> String {
     "Missing Info.plist key '\(key)' — configure the @criipto/verify-expo Expo plugin "
-      + "with 'domain' and 'clientID' options, then run `expo prebuild`."
+      + "options, then run `expo prebuild`."
   }
 
   private func buildEid(_ params: LoginParams) -> Other {

@@ -14,6 +14,7 @@ import expo.modules.kotlin.records.Field
 import expo.modules.kotlin.records.Record
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import eu.idura.verify.IduraVerifyInternalException as SdkInternalException
 import eu.idura.verify.LoginAlreadyInProgressException as SdkLoginAlreadyInProgressException
 import eu.idura.verify.NoSuitableBrowserException as SdkNoSuitableBrowserException
@@ -23,11 +24,11 @@ import eu.idura.verify.UserCancelledException as SdkUserCancelledException
 
 private const val TAG = "CriiptoVerifyExpo"
 
-private const val META_DOMAIN = "criipto.verify.domain"
-private const val META_CLIENT_ID = "criipto.verify.clientId"
+private const val META_DEFAULT_DOMAIN = "criipto.verify.domain"
+private const val META_DOMAINS = "criipto.verify.domains"
 
 private fun missingManifestKeyMessage(key: String): String =
-  "Missing <meta-data android:name=\"$key\"> in AndroidManifest — configure the @criipto/verify-expo Expo plugin with 'domain' and 'clientID' options, then run `expo prebuild`."
+  "Missing <meta-data android:name=\"$key\"> in AndroidManifest — configure the @criipto/verify-expo Expo plugin options, then run `expo prebuild`."
 
 class LoginParams : Record {
   @Field var acrValues: String = ""
@@ -39,6 +40,12 @@ class LoginParams : Record {
   @Field var prompt: String? = null
 
   @Field var action: String? = null
+
+  @Field var domain: String? = null
+}
+
+class WarmUpParams : Record {
+  @Field var domain: String? = null
 }
 
 class ModuleNotConfiguredException(
@@ -56,12 +63,12 @@ class UnknownPromptException(
 // src/NativeLoginResult.d.ts via `npm run generate-native-types`.
 class CriiptoVerifyExpoModule : Module() {
   /**
-   * The lazily-built SDK, and the activity it was built for. `IduraVerify` is bound to that
-   * activity — it registers its activity result launchers against it and stops working once the
-   * activity is destroyed — so the instance is only reused while that activity is still the
-   * current one. Touched exclusively from the main thread, in [ensureSdk].
+   * The lazily-built SDKs, one per domain, and the activity they were built for. `IduraVerify` is
+   * bound to that activity — it registers its activity result launchers against it and stops
+   * working once the activity is destroyed — so the instances are only reused while that activity
+   * is still the current one. Touched exclusively from the main thread, in [ensureSdk].
    */
-  private var sdk: IduraVerify? = null
+  private val sdkByDomain = mutableMapOf<String, IduraVerify>()
   private var sdkActivity: ComponentActivity? = null
 
   override fun definition() =
@@ -75,17 +82,13 @@ class CriiptoVerifyExpoModule : Module() {
         // the next login construct a second one against the same activity, which the SDK rejects.
         sdkActivity?.let {
           if (it.isDestroyed || it.isFinishing) {
-            sdk = null
+            sdkByDomain.clear()
             sdkActivity = null
           }
         }
       }
 
-      // The body is attached by reference, with an explicit type argument, rather than in the
-      // infix `Coroutine { ... }` form `login` uses below: for a zero-argument body the zero-arg
-      // and one-arg `Coroutine` overloads are ambiguous (a bare lambda could still take an
-      // implicit `it`), and ktlint deletes the `{ -> }` that would disambiguate it.
-      AsyncFunction("warmUp").Coroutine<Unit>(this@CriiptoVerifyExpoModule::warmUp)
+      AsyncFunction("warmUp") Coroutine { params: WarmUpParams -> warmUp(params.domain) }
 
       AsyncFunction("login") Coroutine
         { params: LoginParams ->
@@ -93,7 +96,7 @@ class CriiptoVerifyExpoModule : Module() {
             // Constructing the SDK registers activity result launchers and adds a lifecycle
             // observer, both main-thread only. The Coroutine body runs off the main thread, which
             // is where `login` itself wants to be, so only the construction hops over.
-            val sdk = withContext(Dispatchers.Main) { ensureSdk() }
+            val sdk = withContext(Dispatchers.Main) { ensureSdk(params.domain) }
             val result = sdk.login(buildEid(params), params.prompt?.let(::parsePrompt))
             NativeLoginResult.Success().apply {
               idToken = result.jwt.token
@@ -147,8 +150,8 @@ class CriiptoVerifyExpoModule : Module() {
    * nothing here a consumer has to handle. Still logged, because a warm-up that quietly does
    * nothing is otherwise invisible while developing an integration.
    */
-  private suspend fun warmUp() {
-    runCatching { withContext(Dispatchers.Main) { ensureSdk() } }
+  private suspend fun warmUp(domain: String?) {
+    runCatching { withContext(Dispatchers.Main) { ensureSdk(domain) } }
       .onFailure { Log.w(TAG, "warmUp() could not build the SDK", it) }
   }
 
@@ -157,7 +160,7 @@ class CriiptoVerifyExpoModule : Module() {
    * thread: `IduraVerify`'s constructor adds a lifecycle observer, and `LifecycleRegistry` enforces
    * the main thread for that.
    */
-  private fun ensureSdk(): IduraVerify {
+  private fun ensureSdk(requestedDomain: String?): IduraVerify {
     val activity =
       appContext.currentActivity
         ?: throw IllegalStateException(
@@ -169,7 +172,10 @@ class CriiptoVerifyExpoModule : Module() {
           "The host Activity (${activity::class.java.name}) is not a ComponentActivity, which the Idura Verify Android SDK requires.",
         )
 
-    sdk?.let { if (sdkActivity === componentActivity) return it }
+    if (sdkActivity !== componentActivity) {
+      sdkByDomain.clear()
+      sdkActivity = componentActivity
+    }
 
     val metaData =
       componentActivity.packageManager
@@ -177,21 +183,29 @@ class CriiptoVerifyExpoModule : Module() {
           componentActivity.packageName,
           PackageManager.GET_META_DATA,
         ).metaData
-    val domain =
-      metaData?.getString(META_DOMAIN)
-        ?: throw ModuleNotConfiguredException(missingManifestKeyMessage(META_DOMAIN))
+    val defaultDomain =
+      metaData?.getString(META_DEFAULT_DOMAIN)
+        ?: throw ModuleNotConfiguredException(missingManifestKeyMessage(META_DEFAULT_DOMAIN))
+    val domains =
+      metaData.getString(META_DOMAINS)?.let { json ->
+        JSONArray(json).let { array -> (0 until array.length()).map { array.getJSONObject(it) } }
+      } ?: throw ModuleNotConfiguredException(missingManifestKeyMessage(META_DOMAINS))
+    val domain = requestedDomain ?: defaultDomain
+    sdkByDomain[domain]?.let { return it }
+
     val clientID =
-      metaData.getString(META_CLIENT_ID)
-        ?: throw ModuleNotConfiguredException(missingManifestKeyMessage(META_CLIENT_ID))
+      domains.firstOrNull { it.getString("domain") == domain }?.getString("clientID")
+        ?: throw ModuleNotConfiguredException(
+          "Domain '$domain' is not configured. Add it to the @criipto/verify-expo Expo plugin " +
+            "options, then run `expo prebuild`. Configured domains: " +
+            domains.joinToString { it.getString("domain") } + ".",
+        )
 
     return IduraVerify(
       clientID = clientID,
       domain = domain,
       activity = componentActivity,
-    ).also {
-      sdk = it
-      sdkActivity = componentActivity
-    }
+    ).also { sdkByDomain[domain] = it }
   }
 }
 
